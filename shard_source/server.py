@@ -28,16 +28,36 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import sys
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+# Allow `import consolidate` whether the app is launched as `uvicorn server:app`
+# from /app (Docker) or with PYTHONPATH=shard_source (local).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from consolidate import (  # noqa: E402
+    STATE_DIRNAME,
+    ConsolidationError,
+    ConsolidationInterrupted,
+    consolidate_object,
+)
+
+logger = logging.getLogger("shard-source")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 DEFAULT_OBJECT_ID = os.environ.get("OBJECT_ID", "demo-archive-001")
+DEFAULT_DEDUP_OBJECT_ID = os.environ.get("DEDUP_OBJECT_ID", "demo-archive-dedup")
 DEFAULT_TIMEOUT_SLEEP_SECONDS = float(
     os.environ.get("FAULT_TIMEOUT_SECONDS", "30")
 )
@@ -47,13 +67,29 @@ FAULT_MODES = ("ok", "corrupt", "timeout", "delay", "error")
 
 app = FastAPI(
     title="Fault-Injecting Local Shard Source",
-    version="1.0.0",
-    description="Serves 2+1 XOR stripe slices and can simulate timeout/corruption.",
+    version="1.1.0",
+    description=(
+        "Serves 2+1 XOR stripe slices, simulates timeout/corruption, and exposes "
+        "the cross-stripe whole-slice consolidation API."
+    ),
 )
 
 FaultKey = tuple[str, int, str]
 faults: dict[FaultKey, "FaultSpec"] = {}
 faults_lock = asyncio.Lock()
+
+# Consolidation state: one serialization lock per object plus the most recent
+# report per object (also persisted to <object>/.consolidation/state.json).
+consolidate_locks: dict[str, asyncio.Lock] = {}
+last_consolidation_reports: dict[str, dict] = {}
+
+
+def _consolidate_lock(object_id: str) -> asyncio.Lock:
+    lock = consolidate_locks.get(object_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        consolidate_locks[object_id] = lock
+    return lock
 
 
 class FaultSpec(BaseModel):
@@ -89,6 +125,7 @@ async def root() -> dict:
         "service": "fault-injecting-shard-source",
         "data_dir": str(DATA_DIR),
         "object_id": DEFAULT_OBJECT_ID,
+        "dedup_object_id": DEFAULT_DEDUP_OBJECT_ID,
         "endpoints": [
             "/health",
             "/manifest/{object_id}",
@@ -97,6 +134,10 @@ async def root() -> dict:
             "POST /faults",
             "POST /faults/reset",
             "DELETE /faults/{object_id}/{stripe}/{slice_id}",
+            "POST /api/v1/objects/{object_id}/consolidate",
+            "GET /api/v1/objects/{object_id}/consolidation",
+            "POST /consolidate/{object_id} (alias)",
+            "POST /consolidate (body/query object_id; default configured object)",
         ],
         "active_faults": len(faults),
     }
@@ -235,3 +276,181 @@ async def delete_fault(object_id: str, stripe: int, slice_id: str) -> dict:
     async with faults_lock:
         existed = faults.pop(key, None) is not None
     return {"ok": True, "removed": existed}
+
+
+# ---------------------------------------------------------------------------
+# Consolidation (cross-stripe whole-slice deduplication)
+# ---------------------------------------------------------------------------
+
+
+class ConsolidateBody(BaseModel):
+    object_id: str | None = Field(default=None, description="Required by POST /consolidate")
+    dry_run: bool = False
+    step_delay_ms: int = Field(default=0, ge=0, le=120_000)
+    inject_write_failure_at: int | None = Field(default=None, ge=0, le=100_000)
+
+
+async def _run_consolidation(
+    object_id: str,
+    dry_run: bool,
+    step_delay_ms: int,
+    inject_write_failure_at: int | None,
+) -> JSONResponse:
+    """Shared handler for the canonical and alias consolidation routes."""
+    object_dir = _object_dir(object_id)
+    if not (object_dir / "manifest.json").is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"manifest for object {object_id!r} not found at "
+                f"{object_dir / 'manifest.json'}; run seed.py first"
+            ),
+        )
+
+    lock = _consolidate_lock(object_id)
+    if lock.locked():
+        raise HTTPException(
+            status_code=409,
+            detail=f"consolidation already in progress for object {object_id!r}",
+        )
+
+    async with lock:
+        logger.info(
+            "consolidate start object=%s dry_run=%s step_delay_ms=%d inject_at=%s",
+            object_id,
+            dry_run,
+            step_delay_ms,
+            inject_write_failure_at,
+        )
+        try:
+            # The engine is blocking filesystem code; run it off the event loop
+            # so concurrent /shards range reads keep being served.
+            report = await asyncio.to_thread(
+                consolidate_object,
+                object_dir,
+                object_id,
+                dry_run=dry_run,
+                step_delay_ms=step_delay_ms,
+                inject_write_failure_at=inject_write_failure_at,
+            )
+        except ConsolidationInterrupted as exc:
+            logger.warning("consolidate interrupted object=%s: %s", object_id, exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except ConsolidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            logger.exception("consolidate failed object=%s", object_id)
+            raise HTTPException(
+                status_code=500,
+                detail=f"consolidation failed: {type(exc).__name__}: {exc}",
+            ) from exc
+
+    last_consolidation_reports[object_id] = report
+    logger.info(
+        "consolidate done object=%s status=%s reclaimed_bytes=%s slices=%s "
+        "bad_skipped=%s write_errors=%s",
+        object_id,
+        report.get("status"),
+        report.get("reclaimed_bytes"),
+        report.get("reclaimed_whole_slices"),
+        report.get("bad_slice_count"),
+        len(report.get("write_errors", [])),
+    )
+    return JSONResponse(content=report)
+
+
+def _consolidation_query_params(
+    dry_run: bool = Query(False, description="Plan and report only; write nothing"),
+    step_delay_ms: int = Query(
+        0, ge=0, le=120_000, description="Test hook: delay ms between merge actions"
+    ),
+    inject_write_failure_at: int | None = Query(
+        None,
+        ge=0,
+        le=100_000,
+        description="Test hook: fail the given 0-based merge action with OSError",
+    ),
+) -> tuple[bool, int, int | None]:
+    return dry_run, step_delay_ms, inject_write_failure_at
+
+
+@app.post(
+    "/api/v1/objects/{object_id}/consolidate",
+    tags=["consolidation"],
+    summary="Merge identical verified whole slices across stripes",
+)
+async def consolidate_object_api(
+    object_id: str,
+    params: tuple[bool, int, int | None] = Depends(_consolidation_query_params),
+) -> JSONResponse:
+    dry_run, step_delay_ms, inject_at = params
+    return await _run_consolidation(object_id, dry_run, step_delay_ms, inject_at)
+
+
+@app.post(
+    "/consolidate/{object_id}",
+    tags=["consolidation"],
+    summary="Alias for POST /api/v1/objects/{object_id}/consolidate",
+)
+async def consolidate_object_alias(
+    object_id: str,
+    params: tuple[bool, int, int | None] = Depends(_consolidation_query_params),
+) -> JSONResponse:
+    dry_run, step_delay_ms, inject_at = params
+    return await _run_consolidation(object_id, dry_run, step_delay_ms, inject_at)
+
+
+@app.post(
+    "/consolidate",
+    tags=["consolidation"],
+    summary="Consolidate the object given in the JSON body or object_id query",
+)
+async def consolidate_root_alias(
+    body: ConsolidateBody | None = None,
+    object_id: str | None = Query(None, description="Object id (overridden by body)"),
+    params: tuple[bool, int, int | None] = Depends(_consolidation_query_params),
+) -> JSONResponse:
+    query_dry, query_delay, query_inject = params
+    if body is not None:
+        oid = body.object_id or object_id or DEFAULT_OBJECT_ID
+        return await _run_consolidation(
+            oid, body.dry_run, body.step_delay_ms, body.inject_write_failure_at
+        )
+    oid = object_id or DEFAULT_OBJECT_ID
+    return await _run_consolidation(oid, query_dry, query_delay, query_inject)
+
+
+def _report_response(object_id: str) -> JSONResponse:
+    report = last_consolidation_reports.get(object_id)
+    if report is not None:
+        return JSONResponse(content=report)
+    state_path = _object_dir(object_id) / STATE_DIRNAME / "state.json"
+    if state_path.is_file():
+        try:
+            return JSONResponse(content=json.loads(state_path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=500, detail=f"consolidation state unreadable: {exc}"
+            ) from exc
+    raise HTTPException(
+        status_code=404,
+        detail=f"no consolidation run recorded for object {object_id!r}",
+    )
+
+
+@app.get(
+    "/api/v1/objects/{object_id}/consolidation",
+    tags=["consolidation"],
+    summary="Last consolidation report (in-memory or .consolidation/state.json)",
+)
+async def get_consolidation_report(object_id: str) -> JSONResponse:
+    return _report_response(object_id)
+
+
+@app.get(
+    "/consolidation/{object_id}",
+    tags=["consolidation"],
+    summary="Alias for the consolidation report endpoint",
+)
+async def get_consolidation_report_alias(object_id: str) -> JSONResponse:
+    return _report_response(object_id)

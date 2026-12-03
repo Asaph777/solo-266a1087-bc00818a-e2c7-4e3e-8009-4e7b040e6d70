@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # One-command verification WITHOUT Docker: seed data, run unit tests, start
-# both uvicorn apps on localhost, run the 49-check selftest and the demo,
-# then stop the servers.  Used in environments without a Docker daemon and
-# as the fast local regression path.
+# both uvicorn apps on localhost, run the baseline selftest and demo, then
+# the consolidation E2E selftest (concurrent reads / single-replica loss) and
+# the self-contained interruption/resume test (write failure + SIGKILL),
+# then stop the servers.  Used in environments without a Docker daemon and as
+# the fast local regression path.
 #
 #   bash scripts/local_check.sh
 #
@@ -15,6 +17,7 @@ SOURCE_PORT="${SOURCE_PORT:-8081}"
 API_URL="http://127.0.0.1:${API_PORT}"
 SOURCE_URL="http://127.0.0.1:${SOURCE_PORT}"
 OID="${OBJECT_ID:-demo-archive-001}"
+DEDUP_OID="${DEDUP_OBJECT_ID:-demo-archive-dedup}"
 LOG_DIR="$(mktemp -d /tmp/arc-local-check.XXXXXX)"
 
 SRC_PID=""
@@ -29,19 +32,21 @@ trap cleanup EXIT
 
 echo "[local-check] root=$ROOT logs=$LOG_DIR"
 
-echo "[local-check] 1/4 seed demo data"
+echo "[local-check] 1/6 seed demo data (standard + dedup samples)"
 "$PYTHON" "$ROOT/shard_source/seed.py" --data-dir "$ROOT/data" --object-id "$OID"
+"$PYTHON" "$ROOT/shard_source/seed.py" --profile dedup --data-dir "$ROOT/data" --object-id "$DEDUP_OID"
 
-echo "[local-check] 2/4 unit tests"
-PYTHONPATH="$ROOT/api" "$PYTHON" -m unittest discover -s "$ROOT/tests" -v
+echo "[local-check] 2/6 unit tests (codec + consolidation engine)"
+PYTHONPATH="$ROOT/api" "$PYTHON" -m unittest discover -s "$ROOT/tests" -v >"$LOG_DIR/unit.log" 2>&1
 UT=$?
+tail -5 "$LOG_DIR/unit.log" | sed 's/^/  /'
 if [[ $UT -ne 0 ]]; then
-  echo "[local-check] unit tests FAILED ($UT)"
+  echo "[local-check] unit tests FAILED ($UT); see $LOG_DIR/unit.log"
   exit 1
 fi
 
-echo "[local-check] 3/4 start shard-source on :$SOURCE_PORT and api on :$API_PORT"
-DATA_DIR="$ROOT/data" OBJECT_ID="$OID" PYTHONPATH="$ROOT/shard_source" \
+echo "[local-check] 3/6 start shard-source on :$SOURCE_PORT and api on :$API_PORT"
+DATA_DIR="$ROOT/data" OBJECT_ID="$OID" DEDUP_OBJECT_ID="$DEDUP_OID" PYTHONPATH="$ROOT/shard_source" \
   nohup "$PYTHON" -m uvicorn server:app --host 127.0.0.1 --port "$SOURCE_PORT" \
   >"$LOG_DIR/source.log" 2>&1 &
 SRC_PID=$!
@@ -60,22 +65,46 @@ curl -fsS --retry 60 --retry-connrefused --retry-delay 1 "$API_URL/healthz" -o /
   || { echo "api failed to start; see $LOG_DIR/api.log"; exit 1; }
 echo "[local-check] both services healthy"
 
-echo "[local-check] 4/4 selftest + demo"
+FAIL=0
+
+echo "[local-check] 4/6 baseline recovery selftest + demo"
 "$PYTHON" "$ROOT/scripts/selftest.py" \
   --api "$API_URL" --source "$SOURCE_URL" \
   --object-id "$OID" \
-  --original "$ROOT/data/objects/$OID/object.bin"
+  --original "$ROOT/data/objects/$OID/object.bin" \
+  >"$LOG_DIR/selftest.log" 2>&1
 ST=$?
+tail -3 "$LOG_DIR/selftest.log" | sed 's/^/  /'
+[[ $ST -eq 0 ]] || { echo "[local-check] baseline selftest FAILED ($ST)"; tail -40 "$LOG_DIR/selftest.log"; FAIL=1; }
 
 API_URL="$API_URL" SOURCE_URL="$SOURCE_URL" OBJECT_ID="$OID" \
 ORIGINAL="$ROOT/data/objects/$OID/object.bin" \
-  bash "$ROOT/scripts/demo.sh"
+  bash "$ROOT/scripts/demo.sh" >"$LOG_DIR/demo.log" 2>&1
 DT=$?
+tail -3 "$LOG_DIR/demo.log" | sed 's/^/  /'
+[[ $DT -eq 0 ]] || { echo "[local-check] baseline demo FAILED ($DT); see $LOG_DIR/demo.log"; tail -40 "$LOG_DIR/demo.log"; FAIL=1; }
 
-if [[ $ST -ne 0 || $DT -ne 0 ]]; then
-  echo "[local-check] FAILED selftest=$ST demo=$DT; logs: $LOG_DIR"
+echo "[local-check] 5/6 consolidation E2E selftest (concurrency + single-loss)"
+"$PYTHON" "$ROOT/scripts/consolidate_selftest.py" \
+  --api "$API_URL" --source "$SOURCE_URL" \
+  --data-dir "$ROOT/data" --object-id "$DEDUP_OID" \
+  >"$LOG_DIR/consolidate-selftest.log" 2>&1
+CT=$?
+tail -4 "$LOG_DIR/consolidate-selftest.log" | sed 's/^/  /'
+[[ $CT -eq 0 ]] || { echo "[local-check] consolidation selftest FAILED ($CT)"; tail -60 "$LOG_DIR/consolidate-selftest.log"; FAIL=1; }
+
+echo "[local-check] 6/6 consolidation interruption/resume test (own temp services)"
+"$PYTHON" "$ROOT/scripts/consolidate_resume_test.py" \
+  >"$LOG_DIR/consolidate-resume.log" 2>&1
+RT=$?
+tail -4 "$LOG_DIR/consolidate-resume.log" | sed 's/^/  /'
+[[ $RT -eq 0 ]] || { echo "[local-check] consolidation resume test FAILED ($RT)"; tail -60 "$LOG_DIR/consolidate-resume.log"; FAIL=1; }
+
+if [[ $FAIL -ne 0 ]]; then
+  echo "[local-check] FAILED; logs: $LOG_DIR"
   echo "----- api log tail -----"; tail -40 "$LOG_DIR/api.log" || true
   echo "----- source log tail -----"; tail -40 "$LOG_DIR/source.log" || true
   exit 1
 fi
-echo "[local-check] ALL CHECKS PASSED (unit tests + selftest 59 + demo)"
+echo "[local-check] ALL CHECKS PASSED (24 unit + baseline selftest 59 + baseline demo + consolidation 59 + resume 38)"
+

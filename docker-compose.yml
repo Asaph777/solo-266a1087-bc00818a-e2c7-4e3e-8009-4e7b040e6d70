@@ -4,9 +4,11 @@
 #
 # Services:
 #   shard-source : local HTTP shard server with timeout/corruption injection
-#                  (also seeds deterministic demo data into ./data on first run)
+#                  + cross-stripe consolidation API
+#                  (also seeds deterministic demo data and the duplicate-rich
+#                   demo-archive-dedup sample into ./data on first run)
 #   api          : FastAPI offset/length range API with stripe verification
-#                  and XOR reconstruction.
+#                  and XOR reconstruction; lazily serves every seeded object
 #
 # Published ports:
 #   API           http://localhost:8000  (docs at /docs)
@@ -24,6 +26,9 @@ services:
       OBJECT_ID: ${OBJECT_ID:-demo-archive-001}
       OBJECT_SIZE: ${OBJECT_SIZE:-180000}
       STRIPE_DATA_BYTES: ${STRIPE_DATA_BYTES:-65536}
+      # Second deterministic sample with deliberate cross-stripe duplicate
+      # slices (plus one planted bad slice) for the consolidation API demo.
+      DEDUP_OBJECT_ID: ${DEDUP_OBJECT_ID:-demo-archive-dedup}
       # A injected "timeout" sleeps this long by default; the API client
       # times out sooner (SHARD_TIMEOUT_SECONDS) and reconstructs instead.
       FAULT_TIMEOUT_SECONDS: "30"

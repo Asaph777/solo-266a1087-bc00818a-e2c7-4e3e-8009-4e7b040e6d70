@@ -7,6 +7,7 @@ source serves the manifest as JSON at ``GET /manifest/{object_id}``.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,6 +18,14 @@ from .stripe import ENCODING_NAME, SLICE_IDS
 
 class ManifestError(ValueError):
     pass
+
+
+class ManifestNotFoundError(ManifestError):
+    """The shard source has no manifest for the requested object (HTTP 404)."""
+
+
+class ManifestUnavailableError(ManifestError):
+    """The manifest could not be fetched/parsed from the shard source."""
 
 
 @dataclass(frozen=True)
@@ -129,3 +138,64 @@ async def fetch_manifest(url: str, client: httpx.AsyncClient) -> Manifest:
     if not isinstance(payload, dict):
         raise ManifestError("manifest response is not a JSON object")
     return parse_manifest(payload)
+
+
+class ManifestRegistry:
+    """Cached manifest access for the configured object plus lazy others.
+
+    The service starts with one configured object (``MANIFEST_URL``).  Range
+    and meta routes for any other object id fetch its manifest from
+    ``{shard_base_url}/manifest/{object_id}`` on first use and cache it, so
+    the same API serves the cross-stripe dedup sample without a second
+    deployment.  A per-object lock prevents duplicate concurrent fetches.
+    """
+
+    def __init__(self, shard_base_url: str, timeout_seconds: float = 10.0) -> None:
+        self.base_url = shard_base_url.rstrip("/")
+        self._client = httpx.AsyncClient(timeout=timeout_seconds)
+        self._cache: dict[str, Manifest] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def seed(self, manifest: Manifest) -> None:
+        self._cache[manifest.object_id] = manifest
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def get(self, object_id: str) -> Manifest:
+        cached = self._cache.get(object_id)
+        if cached is not None:
+            return cached
+
+        lock = self._locks.setdefault(object_id, asyncio.Lock())
+        async with lock:
+            cached = self._cache.get(object_id)
+            if cached is not None:
+                return cached
+
+            url = f"{self.base_url}/manifest/{object_id}"
+            try:
+                response = await self._client.get(url)
+            except httpx.HTTPError as exc:
+                raise ManifestUnavailableError(
+                    f"manifest fetch {url} failed: {type(exc).__name__}: {exc}"
+                ) from exc
+
+            if response.status_code == 404:
+                raise ManifestNotFoundError(
+                    f"shard source has no manifest for object {object_id!r} ({url})"
+                )
+            if response.status_code != 200:
+                raise ManifestUnavailableError(
+                    f"manifest fetch {url} returned HTTP {response.status_code}: "
+                    f"{response.text[:200]}"
+                )
+            try:
+                payload = response.json()
+                manifest = parse_manifest(payload)
+            except (ValueError, ManifestError) as exc:
+                raise ManifestUnavailableError(
+                    f"manifest at {url} is invalid: {exc}"
+                ) from exc
+            self._cache[object_id] = manifest
+            return manifest

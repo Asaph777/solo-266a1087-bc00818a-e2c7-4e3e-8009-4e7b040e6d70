@@ -11,11 +11,13 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# seed.py is stdlib-only; server.py is the fault-injecting HTTP source.
-COPY seed.py server.py ./
+# seed.py is stdlib-only; consolidate.py is the stdlib-only dedup engine;
+# server.py is the fault-injecting HTTP source + consolidation API.
+COPY seed.py consolidate.py server.py ./
 
 EXPOSE 8081
 
-# Seed deterministic demo data on first start (no-op when manifest exists),
+# Seed deterministic demo data on first start (no-op when manifests exist),
+# including the cross-stripe duplicate sample used by the consolidation demo,
 # then serve.  OBJECT_SIZE / STRIPE_DATA_BYTES come from compose environment.
-CMD ["sh", "-c", "python seed.py --data-dir \"$DATA_DIR\" --object-id \"${OBJECT_ID:-demo-archive-001}\" --size \"${OBJECT_SIZE:-180000}\" --stripe-data-bytes \"${STRIPE_DATA_BYTES:-65536}\" && exec uvicorn server:app --host 0.0.0.0 --port 8081"]
+CMD ["sh", "-c", "python seed.py --data-dir \"$DATA_DIR\" --object-id \"${OBJECT_ID:-demo-archive-001}\" --size \"${OBJECT_SIZE:-180000}\" --stripe-data-bytes \"${STRIPE_DATA_BYTES:-65536}\" && python seed.py --profile dedup --data-dir \"$DATA_DIR\" --object-id \"${DEDUP_OBJECT_ID:-demo-archive-dedup}\" && exec uvicorn server:app --host 0.0.0.0 --port 8081"]

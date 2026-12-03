@@ -29,7 +29,13 @@ from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse, Response
 
 from .config import Settings
-from .manifest import Manifest, fetch_manifest
+from .manifest import (
+    Manifest,
+    ManifestNotFoundError,
+    ManifestRegistry,
+    ManifestUnavailableError,
+    fetch_manifest,
+)
 from .recovery import StripeRecovery, recover_stripe
 from .source_client import ShardSourceClient
 from .stripe import RangeError, resolve_end, stripe_spans
@@ -45,11 +51,46 @@ def _error(status_code: int, body: dict[str, Any]) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=body)
 
 
+async def resolve_manifest(app: FastAPI, object_id: str) -> Manifest | JSONResponse:
+    """Resolve the manifest for a route's object id.
+
+    The startup-configured object is preloaded; any other object is fetched
+    lazily from the shard source and cached.  Returns an error response when
+    the object is unknown (404) or its manifest cannot be loaded (503).
+    """
+    registry: ManifestRegistry = app.state.registry
+    configured: Manifest | None = app.state.manifest
+    try:
+        return await registry.get(object_id)
+    except ManifestNotFoundError:
+        return _error(
+            404,
+            {
+                "error": "unknown_object",
+                "object_id": object_id,
+                "known_object_id": configured.object_id if configured else None,
+            },
+        )
+    except ManifestUnavailableError as exc:
+        logger.warning("manifest unavailable for object=%s: %s", object_id, exc)
+        return _error(
+            503,
+            {
+                "error": "manifest_unavailable",
+                "message": "The manifest for the requested object could not be loaded.",
+                "object_id": object_id,
+                "detail": str(exc),
+            },
+        )
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = Settings.from_env()
     app.state.settings = settings
     app.state.manifest = None
+    registry = ManifestRegistry(settings.shard_base_url)
+    app.state.registry = registry
     source = ShardSourceClient(settings.shard_base_url, settings.shard_timeout_seconds)
     app.state.source = source
 
@@ -84,15 +125,18 @@ async def lifespan(app: FastAPI):
     if app.state.manifest is None:
         logger.error(
             "could not load manifest from %s after %d attempts; "
-            "range requests will return 503",
+            "requests for the configured object will retry lazily and return 503",
             settings.manifest_url,
             settings.manifest_retries,
         )
+    else:
+        registry.seed(app.state.manifest)
 
     try:
         yield
     finally:
         await source.aclose()
+        await registry.aclose()
 
 
 async def serve_range(
@@ -100,25 +144,11 @@ async def serve_range(
 ) -> Response:
     """Core range-serving logic shared by the canonical and alias routes."""
     settings: Settings = app.state.settings
-    manifest: Manifest | None = app.state.manifest
 
-    if manifest is None:
-        return _error(
-            503,
-            {
-                "error": "manifest_unavailable",
-                "message": "The manifest could not be loaded from the shard source.",
-            },
-        )
-    if object_id != manifest.object_id:
-        return _error(
-            404,
-            {
-                "error": "unknown_object",
-                "object_id": object_id,
-                "known_object_id": manifest.object_id,
-            },
-        )
+    manifest = await resolve_manifest(app, object_id)
+    if isinstance(manifest, JSONResponse):
+        return manifest
+
     if length > settings.max_range_bytes:
         return _error(
             413,
@@ -252,24 +282,9 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/objects/{object_id}/meta", tags=["objects"])
     async def object_meta(object_id: str) -> JSONResponse:
-        manifest: Manifest | None = app.state.manifest
-        if manifest is None:
-            return _error(
-                503,
-                {
-                    "error": "manifest_unavailable",
-                    "message": "The manifest could not be loaded from the shard source.",
-                },
-            )
-        if object_id != manifest.object_id:
-            return _error(
-                404,
-                {
-                    "error": "unknown_object",
-                    "object_id": object_id,
-                    "known_object_id": manifest.object_id,
-                },
-            )
+        manifest = await resolve_manifest(app, object_id)
+        if isinstance(manifest, JSONResponse):
+            return manifest
         return JSONResponse(
             content={
                 "object_id": manifest.object_id,
